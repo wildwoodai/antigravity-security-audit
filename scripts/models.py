@@ -6,6 +6,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional
 import hashlib
+import re
+import urllib.parse
 
 
 SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
@@ -134,6 +136,10 @@ class AuditReport:
     overall_grade: str = "A+"
     domain_scores: Dict[str, int] = field(default_factory=dict)
     baseline_diff: Optional[Dict[str, Any]] = None
+    repo_scanned: bool = False
+    url_scanned: bool = False
+    scan_incomplete: bool = False
+    scan_errors: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -145,6 +151,10 @@ class AuditReport:
             "detected_stack": self.detected_stack,
             "files_scanned": self.files_scanned,
             "passive_requests_made": self.passive_requests_made,
+            "repo_scanned": self.repo_scanned,
+            "url_scanned": self.url_scanned,
+            "scan_incomplete": self.scan_incomplete,
+            "scan_errors": self.scan_errors,
             "overall_score": self.overall_score,
             "overall_grade": self.overall_grade,
             "domain_scores": self.domain_scores,
@@ -226,20 +236,141 @@ def compute_scores(report: AuditReport) -> None:
         repeat_mult = 1.0 if occ == 1 else (0.4 if occ == 2 else 0.15)
         total_penalty += base * conf_mult * repeat_mult * 0.65
 
+    primary_target_failed = (
+        (bool(report.target_repo) and not report.repo_scanned)
+        or (bool(report.target_url) and not report.url_scanned)
+        or bool(report.scan_errors)
+    )
+    if primary_target_failed:
+        if not report.repo_scanned and not report.url_scanned:
+            domain_scores = {k: 0 for k in DOMAIN_LABELS}
+        report.domain_scores = domain_scores
+        report.scan_incomplete = True
+        report.overall_score = 0
+        report.overall_grade = "INCOMPLETE"
+        return
+
+    report.scan_incomplete = False
     counts = count_by_severity(report.findings)
-    raw_score = max(0, min(100, round(100 - total_penalty)))
+    overall_score = max(0, min(100, round(100 - total_penalty)))
+    if counts["CRITICAL"] > 0:
+        overall_score = min(overall_score, 54)
+    elif counts["HIGH"] >= 3:
+        overall_score = min(overall_score, 69)
+    elif counts["HIGH"] > 0:
+        overall_score = min(overall_score, 79)
+
     report.domain_scores = domain_scores
-    report.overall_score = raw_score
+    report.overall_score = overall_score
     report.overall_grade = score_to_grade(
-        raw_score, critical_count=counts["CRITICAL"], high_count=counts["HIGH"]
+        overall_score, critical_count=counts["CRITICAL"], high_count=counts["HIGH"]
+    )
+
+
+_SENSITIVE_URL_PARAM_KEYS = frozenset({
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "key",
+    "auth",
+    "authorization",
+    "sig",
+    "signature",
+    "client_secret",
+    "private_key",
+    "session",
+    "session_id",
+    "sessionid",
+    "jwt",
+    "x-api-key",
+    "x_api_key",
+})
+
+_SENSITIVE_URL_PARAM_SUFFIX_RE = re.compile(
+    r"(?:^|[_-])(?:api_?key|token|secret|password|passwd|private_?key|sig|signature|auth|session|jwt)$",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_url_param(key_name: str) -> bool:
+    norm = urllib.parse.unquote_plus(key_name).strip().lower()
+    if not norm:
+        return False
+    return norm in _SENSITIVE_URL_PARAM_KEYS or bool(_SENSITIVE_URL_PARAM_SUFFIX_RE.search(norm))
+
+
+def _redact_query_params(qs: str) -> str:
+    if not qs:
+        return qs
+    out_parts: List[str] = []
+    for part in qs.split("&"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if _is_sensitive_url_param(k) and v:
+                out_parts.append(f"{k}=[REDACTED]")
+            else:
+                out_parts.append(part)
+        else:
+            out_parts.append(part)
+    return "&".join(out_parts)
+
+
+def redact_url(url: str) -> str:
+    """Strip embedded credentials (`user:pass@` / `user@`) from URL authorities
+    and redact sensitive query/fragment parameter values."""
+    if not isinstance(url, str) or not url:
+        return url
+
+    def _redact_single_url(raw: str) -> str:
+        # 1. Strip userinfo@ inside the URL authority (handles passwords containing '@')
+        m = re.match(r"^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)([^/?#\\]*)(.*)$", raw)
+        if m:
+            prefix, authority, rest = m.group(1), m.group(2), m.group(3)
+            if "@" in authority:
+                _, hostport = authority.rsplit("@", 1)
+                authority = f"[REDACTED]@{hostport}"
+            working = f"{prefix}{authority}{rest}"
+        else:
+            working = raw
+
+        # 2. Split off fragment (#...) and query (?...) without altering host/path encoding
+        frag = ""
+        if "#" in working:
+            working, frag = working.split("#", 1)
+            if "=" in frag:
+                frag = _redact_query_params(frag)
+            frag = "#" + frag
+
+        if "?" in working:
+            base, qs = working.split("?", 1)
+            working = f"{base}?{_redact_query_params(qs)}"
+
+        return f"{working}{frag}"
+
+    # If the input is a standalone URL (no whitespace), redact directly;
+    # otherwise redact any embedded http(s):// URLs inside a larger string (e.g. exception text).
+    if not any(ch.isspace() for ch in url):
+        return _redact_single_url(url)
+
+    return re.sub(
+        r"(?:https?://[^\s'\"`<>]+)",
+        lambda m: _redact_single_url(m.group(0)),
+        url,
+        flags=re.IGNORECASE,
     )
 
 
 def redact_secret(text: str, max_len: int = 120) -> str:
     """Mask potential high-entropy secrets or tokens in evidence snippets so audit
     reports never accidentally leak live credentials."""
-    import re
-
     redacted = text.strip()
 
     # PEM private key blocks and standalone headers
@@ -308,18 +439,26 @@ def redact_secret(text: str, max_len: int = 120) -> str:
         flags=re.IGNORECASE,
     )
 
-    # Unquoted KEY=VALUE / KEY: VALUE assignments for secret-named identifiers
+    # Unquoted KEY=VALUE / KEY: VALUE assignments for secret-named identifiers (including URL query params)
     redacted = re.sub(
-        rf"((?:^|[\s;,{{(])(?:export\s+)?[A-Za-z0-9_]*(?:{secret_key_names}|_key)\s*[:=]\s*)(?!['\"])(?!\*{3}REDACTED\*{3})(?!(?:true|false|null|none|undefined|process\.env|os\.environ)\b)([^\s'\"`,;}}\])#]{{6,}})",
+        rf"((?:^|[\s;,{{(?&])(?:export\s+)?[A-Za-z0-9_]*(?:{secret_key_names}|_key)\s*[:=]\s*)(?!['\"])(?!\*{3}REDACTED\*{3}|\[REDACTED\])(?!(?:true|false|null|none|undefined|process\.env|os\.environ)\b)([^\s'\"`,;}}\])#&]{{6,}})",
         r"\1***REDACTED***",
         redacted,
         flags=re.IGNORECASE,
     )
 
-    # Embedded URI credentials (e.g. postgres://user:pass@host)
+    # URL query/fragment sensitive parameters (also covers short values and key/auth/sig/session/jwt)
     redacted = re.sub(
-        r"(://[^:/\s]+:)([^@\s]{4,})(@)",
-        r"\1***REDACTED***\3",
+        r"([?&#](?:api_?key|token|access_?token|refresh_?token|id_?token|auth_?token|secret|password|passwd|pwd|key|auth|authorization|sig|signature|client_?secret|private_?key|session|session_?id|jwt|x[-_]api[-_]key)\s*=\s*)(?!\*{3}REDACTED\*{3}|\[REDACTED\])([^&#\s'\"`<>]+)",
+        r"\1***REDACTED***",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+
+    # Embedded URI credentials (e.g. https://admin:pass@host or postgres://user:pass@host)
+    redacted = re.sub(
+        r"(://)([^/\s?#]*:[^/\s?#]*)(@)",
+        r"\1[REDACTED]\3",
         redacted,
         flags=re.IGNORECASE,
     )

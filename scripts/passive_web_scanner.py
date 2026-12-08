@@ -28,7 +28,7 @@ from email.message import Message
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
 
-from models import Finding, PostureCheck, redact_secret
+from models import Finding, PostureCheck, redact_secret, redact_url
 
 USER_AGENT = "WebsiteSecurityAuditor-Passive/1.0 (Defensive Posture Check)"
 DEFAULT_TIMEOUT = 10
@@ -289,7 +289,7 @@ def _extract_raw_authority_host(url: str) -> Tuple[str, str, bool]:
         raise ValueError("URL contains whitespace or control characters")
     m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", url)
     if not m:
-        raise ValueError(f"Invalid URL format: {url}")
+        raise ValueError(f"Invalid URL format: {redact_url(url)}")
     scheme = m.group(1).lower()
     if scheme not in {"http", "https"}:
         raise ValueError(f"Disallowed URL scheme `{scheme}`")
@@ -308,11 +308,11 @@ def _extract_raw_authority_host(url: str) -> Tuple[str, str, bool]:
     if raw_authority.startswith("["):
         close_idx = raw_authority.find("]")
         if close_idx < 0:
-            raise ValueError(f"Malformed IPv6 authority in URL: {url}")
+            raise ValueError(f"Malformed IPv6 authority in URL: {redact_url(url)}")
         raw_host = raw_authority[1:close_idx].lower()
         after = raw_authority[close_idx + 1 :]
         if after and not re.fullmatch(r":[0-9]{1,5}", after, re.ASCII):
-            raise ValueError(f"Invalid port in URL: {url}")
+            raise ValueError(f"Invalid port in URL: {redact_url(url)}")
         if after:
             pnum = int(after[1:])
             if not (1 <= pnum <= 65535):
@@ -601,6 +601,8 @@ class PassiveWebScanner:
         self.findings: List[Finding] = []
         self.posture_checks: List[PostureCheck] = []
         self.warnings: List[str] = []
+        self.scan_errors: List[str] = []
+        self.url_scanned: bool = False
         self.requests_made: int = 0
         self._no_redirect_opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -608,19 +610,29 @@ class PassiveWebScanner:
         )
 
     def scan(self) -> None:
+        safe_url = redact_url(self.url)
         try:
             raw_scheme, raw_host, raw_port = _extract_raw_authority_host(self.url)
         except ValueError as exc:
-            self.warnings.append(f"Blocked invalid target URL `{self.url}`: {exc}")
+            msg = f"Blocked invalid target URL `{safe_url}`: {redact_url(str(exc))}"
+            self.warnings.append(msg)
+            self.scan_errors.append(msg)
+            self.url_scanned = False
             return
 
         parsed = urllib.parse.urlparse(self.url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            self.warnings.append(f"Invalid target URL (must be http:// or https://): {self.url}")
+            msg = f"Invalid target URL (must be http:// or https://): {safe_url}"
+            self.warnings.append(msg)
+            self.scan_errors.append(msg)
+            self.url_scanned = False
             return
 
         if parsed.username or parsed.password:
-            self.warnings.append(f"Blocked target URL with embedded credentials: {self.url}")
+            msg = f"Blocked target URL with embedded credentials: {safe_url}"
+            self.warnings.append(msg)
+            self.scan_errors.append(msg)
+            self.url_scanned = False
             return
 
         init_port = parsed.port or (443 if raw_scheme == "https" else 80)
@@ -634,7 +646,10 @@ class PassiveWebScanner:
         try:
             _resolve_and_validate_host(raw_host, allow_local_dev=self._initial_is_local_dev)
         except ValueError as exc:
-            self.warnings.append(f"Blocked target URL `{self.url}` (SSRF/host policy): {exc}")
+            msg = f"Blocked target URL `{safe_url}` (SSRF/host policy): {redact_url(str(exc))}"
+            self.warnings.append(msg)
+            self.scan_errors.append(msg)
+            self.url_scanned = False
             return
 
         host = raw_host
@@ -648,7 +663,7 @@ class PassiveWebScanner:
                     self._check_http_to_https_redirect(host)
         else:
             self.posture_checks.append(
-                PostureCheck("tls", "HTTPS transport", "FAIL", f"Target URL uses cleartext HTTP ({self.url})", "Serve all web traffic exclusively over HTTPS with HSTS.")
+                PostureCheck("tls", "HTTPS transport", "FAIL", f"Target URL uses cleartext HTTP ({safe_url})", "Serve all web traffic exclusively over HTTPS with HSTS.")
             )
             self.findings.append(
                 Finding(
@@ -661,7 +676,7 @@ class PassiveWebScanner:
                     owasp_2025="A04:2025",
                     asvs_5="V12.1",
                     cwe="CWE-319",
-                    location=self.url,
+                    location=safe_url,
                     evidence=f"Scheme is http:// on {host}:{port}",
                     attack_vector="Traffic over cleartext HTTP can be eavesdropped or altered by any network intermediary (MitM), exposing credentials and cookies.",
                     remediation="Enable TLS 1.2+/1.3 with a trusted certificate, redirect all HTTP traffic (301/308) to HTTPS, and enable HSTS.",
@@ -672,15 +687,22 @@ class PassiveWebScanner:
         # 2. Primary passive GET request
         status, headers, body, final_url = self._passive_get(self.url, follow_redirects=True)
         if status is None:
+            self.url_scanned = False
+            if not self.scan_errors:
+                self.scan_errors.append(
+                    f"Primary target URL `{safe_url}` failed to fetch (blocked, unreachable, or timed out)."
+                )
             return
 
+        self.url_scanned = True
+        safe_final_url = redact_url(final_url)
         final_is_https = urllib.parse.urlparse(final_url).scheme == "https"
-        self._audit_headers(final_url, headers, final_is_https)
-        self._audit_cookies(final_url, headers, final_is_https)
+        self._audit_headers(safe_final_url, headers, final_is_https)
+        self._audit_cookies(safe_final_url, headers, final_is_https)
         if body is not None:
             content_type = (headers.get("Content-Type") or "").lower()
             if "html" in content_type or body.lstrip().startswith("<"):
-                self._audit_html(final_url, body, headers)
+                self._audit_html(safe_final_url, body, headers)
 
         # 3. Passive CORS posture check (read-only GET with benign Origin headers)
         self._audit_cors_passive(final_url)
@@ -692,27 +714,30 @@ class PassiveWebScanner:
 
         # 5. Optional user-supplied extra URLs (strictly same scheme + host + normalized port, capped)
         base_origin = (raw_scheme, host.lower(), port)
+        safe_origin = redact_url(origin)
         for raw_extra in self.extra_urls[:5]:
             clean_extra = raw_extra.strip()
+            safe_extra = redact_url(raw_extra)
             try:
                 ex_scheme, ex_host, _ = _extract_raw_authority_host(clean_extra)
                 ep = urllib.parse.urlparse(clean_extra)
                 ex_port = ep.port or (443 if ex_scheme == "https" else 80)
             except ValueError:
                 self.warnings.append(
-                    f"Skipped invalid extra URL outside target origin `{parsed.scheme}://{parsed.netloc}`: {raw_extra}"
+                    f"Skipped invalid extra URL outside target origin `{safe_origin}`: {safe_extra}"
                 )
                 continue
             if (ex_scheme, ex_host.lower(), ex_port) != base_origin:
                 self.warnings.append(
-                    f"Skipped extra URL outside target origin `{parsed.scheme}://{parsed.netloc}`: {raw_extra}"
+                    f"Skipped extra URL outside target origin `{safe_origin}`: {safe_extra}"
                 )
                 continue
             es, eh, _, efinal = self._passive_get(clean_extra, follow_redirects=True)
             if es is not None:
+                safe_efinal = redact_url(efinal)
                 efinal_is_https = urllib.parse.urlparse(efinal).scheme == "https"
-                self._audit_headers(efinal, eh, efinal_is_https, is_secondary=True)
-                self._audit_cookies(efinal, eh, efinal_is_https)
+                self._audit_headers(safe_efinal, eh, efinal_is_https, is_secondary=True)
+                self._audit_cookies(safe_efinal, eh, efinal_is_https)
 
         # 6. Passive DNS & Domain Security Checks
         if not self.skip_dns:
@@ -743,12 +768,12 @@ class PassiveWebScanner:
                     cur_host, allow_local_dev=hop_allow_local
                 )
             except ValueError as exc:
-                self.warnings.append(f"Blocked passive GET for {current_url}: {exc}")
+                self.warnings.append(f"Blocked passive GET for {redact_url(current_url)}: {redact_url(str(exc))}")
                 return None, Message(), None, current_url
 
             if self.requests_made >= MAX_PASSIVE_REQUESTS:
                 self.warnings.append(
-                    f"Passive request cap ({MAX_PASSIVE_REQUESTS}) reached; skipped {current_url}"
+                    f"Passive request cap ({MAX_PASSIVE_REQUESTS}) reached; skipped {redact_url(current_url)}"
                 )
                 return None, Message(), None, current_url
 
@@ -783,7 +808,7 @@ class PassiveWebScanner:
                     with contextlib.suppress(OSError):
                         e.close()
             except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ssl.SSLError, http.client.HTTPException) as exc:
-                self.warnings.append(f"Passive GET failed for {current_url}: {exc}")
+                self.warnings.append(f"Passive GET failed for {redact_url(current_url)}: {redact_url(str(exc))}")
                 return None, Message(), None, current_url
 
             if follow_redirects and status in {301, 302, 303, 307, 308}:
@@ -792,7 +817,7 @@ class PassiveWebScanner:
                     return status, headers, body, current_url
                 if hop >= MAX_REDIRECT_HOPS:
                     self.warnings.append(
-                        f"Stopped after {MAX_REDIRECT_HOPS} redirect hops at {current_url}"
+                        f"Stopped after {MAX_REDIRECT_HOPS} redirect hops at {redact_url(current_url)}"
                     )
                     return status, headers, body, current_url
 
@@ -801,13 +826,13 @@ class PassiveWebScanner:
                     next_scheme, _, _ = _extract_raw_authority_host(next_url)
                 except ValueError as exc:
                     self.warnings.append(
-                        f"Blocked unsafe redirect target `{next_url}` from `{current_url}`: {exc}"
+                        f"Blocked unsafe redirect target `{redact_url(next_url)}` from `{redact_url(current_url)}`: {redact_url(str(exc))}"
                     )
                     return None, Message(), None, next_url
 
                 if cur_scheme == "https" and next_scheme == "http":
                     self.warnings.append(
-                        f"Blocked HTTPS-to-HTTP redirect downgrade from `{current_url}` to `{next_url}`"
+                        f"Blocked HTTPS-to-HTTP redirect downgrade from `{redact_url(current_url)}` to `{redact_url(next_url)}`"
                     )
                     return None, Message(), None, next_url
 
@@ -832,15 +857,16 @@ class PassiveWebScanner:
             )
             return
         loc = headers.get("Location") or ""
+        safe_loc = redact_url(loc)
         if status in {301, 302, 307, 308} and loc.lower().startswith("https://"):
             loc_host = (urllib.parse.urlparse(loc).hostname or "").lower()
             if status in {301, 308} and loc_host == host.lower():
                 self.posture_checks.append(
-                    PostureCheck("tls", "HTTP -> HTTPS Redirect", "PASS", f"HTTP {status} redirects directly to {loc}")
+                    PostureCheck("tls", "HTTP -> HTTPS Redirect", "PASS", f"HTTP {status} redirects directly to {safe_loc}")
                 )
             else:
                 self.posture_checks.append(
-                    PostureCheck("tls", "HTTP -> HTTPS Redirect", "WARN", f"HTTP {status} redirects to {loc} (prefer 301/308 to same host first for HSTS preload)")
+                    PostureCheck("tls", "HTTP -> HTTPS Redirect", "WARN", f"HTTP {status} redirects to {safe_loc} (prefer 301/308 to same host first for HSTS preload)")
                 )
         else:
             self.posture_checks.append(
@@ -858,7 +884,7 @@ class PassiveWebScanner:
                     asvs_5="V12.1",
                     cwe="CWE-319",
                     location=http_url,
-                    evidence=f"GET {http_url} -> HTTP {status}, Location: {loc or '(none)'}",
+                    evidence=f"GET {http_url} -> HTTP {status}, Location: {safe_loc or '(none)'}",
                     attack_vector="Users typing your bare domain without https:// may connect in cleartext or be downgraded via SSL-stripping attacks.",
                     remediation="Configure a permanent 301/308 redirect from http:// to https:// on the same host before any www/apex redirect.",
                     hardening_phase="P0",
@@ -1506,6 +1532,7 @@ class PassiveWebScanner:
     def _audit_cors_passive(self, url: str) -> None:
         """Send strictly read-only GET with benign untrusted Origin headers to check
         whether the server dangerously reflects arbitrary or null origins."""
+        safe_url = redact_url(url)
         test_origin = "https://example.invalid"
         status, headers, _, _ = self._passive_get(url, extra_headers={"Origin": test_origin}, follow_redirects=False)
         if status is None:
@@ -1528,7 +1555,7 @@ class PassiveWebScanner:
                     owasp_2025="A01:2025",
                     asvs_5="V3.4",
                     cwe="CWE-942",
-                    location=url,
+                    location=safe_url,
                     evidence=f"Sent Origin: {test_origin} -> ACAO: {acao}, ACAC: {acac or '(unset)'}",
                     attack_vector=(
                         "Arbitrary origin reflection"
@@ -1552,7 +1579,7 @@ class PassiveWebScanner:
                     owasp_2025="A01:2025",
                     asvs_5="V3.4",
                     cwe="CWE-942",
-                    location=url,
+                    location=safe_url,
                     evidence=f"ACAO: {acao}, ACAC: {acac}",
                     attack_vector="Wildcard CORS paired with credentials signals broken origin enforcement on authenticated endpoints.",
                     remediation="Use an explicit trusted origin allowlist whenever credentials are enabled.",
@@ -1576,7 +1603,7 @@ class PassiveWebScanner:
                     owasp_2025="A01:2025",
                     asvs_5="V3.4",
                     cwe="CWE-942",
-                    location=url,
+                    location=safe_url,
                     evidence=f"Sent Origin: null -> ACAO: null, ACAC: {acac2 or '(unset)'}",
                     attack_vector="Any attacker webpage can generate `Origin: null` from a sandboxed iframe to bypass origin checks.",
                     remediation="Never whitelist the `null` origin in CORS configuration.",
@@ -1602,7 +1629,7 @@ class PassiveWebScanner:
             return
 
         if inspector.mixed_content:
-            sample = ", ".join(f"{t}:{u}" for t, u in inspector.mixed_content[:3])
+            sample = ", ".join(f"{t}:{redact_url(u)}" for t, u in inspector.mixed_content[:3])
             self.posture_checks.append(PostureCheck("html", "Mixed Content Check", "FAIL", f"{len(inspector.mixed_content)} HTTP asset(s) on HTTPS page"))
             self.findings.append(
                 Finding(
@@ -1641,7 +1668,7 @@ class PassiveWebScanner:
                     asvs_5="V3.6",
                     cwe="CWE-353",
                     location=url,
-                    evidence=", ".join(inspector.scripts_without_sri[:3])[:120],
+                    evidence=", ".join(redact_url(u) for u in inspector.scripts_without_sri[:3])[:120],
                     attack_vector="If a third-party CDN is compromised, tampered JavaScript will execute directly in your visitors' browsers.",
                     remediation="Self-host versioned scripts via your bundle or add `integrity=\"sha384-...\" crossorigin=\"anonymous\"` attributes.",
                     hardening_phase="P1",
@@ -1663,7 +1690,7 @@ class PassiveWebScanner:
                     asvs_5="V3.5",
                     cwe="CWE-1022",
                     location=url,
-                    evidence=", ".join(inspector.unsafe_blank_links[:3])[:120],
+                    evidence=", ".join(redact_url(u) for u in inspector.unsafe_blank_links[:3])[:120],
                     attack_vector="Legacy browsers allow newly opened tabs to navigate the opener tab via `window.opener` (reverse tabnabbing).",
                     remediation="Add `rel=\"noopener noreferrer\"` to all external links using `target=\"_blank\"`.",
                     hardening_phase="P2",
@@ -1671,6 +1698,7 @@ class PassiveWebScanner:
             )
 
         if inspector.insecure_forms or (parsed.scheme == "http" and inspector.has_password_input):
+            safe_forms = [redact_url(u) for u in inspector.insecure_forms[:2]]
             self.findings.append(
                 Finding(
                     rule_id="HTML-INSECURE-FORM",
@@ -1683,7 +1711,7 @@ class PassiveWebScanner:
                     asvs_5="V12.1",
                     cwe="CWE-319",
                     location=url,
-                    evidence=f"insecure_forms={inspector.insecure_forms[:2]}, http_password={parsed.scheme == 'http' and inspector.has_password_input}",
+                    evidence=f"insecure_forms={safe_forms}, http_password={parsed.scheme == 'http' and inspector.has_password_input}",
                     attack_vector="Credentials or sensitive form data submitted over cleartext HTTP can be captured trivially on the network.",
                     remediation="Serve all forms exclusively over HTTPS and use HTTPS-only relative/absolute form actions + CSP `form-action 'self'`.",
                     hardening_phase="P0",

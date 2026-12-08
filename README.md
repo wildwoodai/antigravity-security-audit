@@ -12,7 +12,7 @@ It pairs a **zero-dependency deterministic Python 3 stdlib static + passive peri
 
 > **Scope:** Strictly for **web applications** — websites, SPAs, SSR/full-stack web apps, PWAs, and web-facing APIs. Strictly **defensive and non-exploitative**: zero fuzzing, zero brute-forcing, zero directory enumeration, zero exploit payloads, and zero state-changing HTTP requests.
 >
-> **Prefer a visual dashboard?** This standalone skill powers the headless workflow; if you want an interactive GUI plugin alongside Feature Builder, Optimizer, and Error Checker, see the companion **[Builder Suite for Google Antigravity](https://github.com/wildwoodai/Builder-Suite-for-Google-Antigravity)**.
+> **Prefer a visual dashboard?** This standalone skill powers the headless workflow; if you want an interactive GUI plugin uniting all 4 tools — **1. Feature Builder**, **2. Optimizer**, **3. Error Checker**, and **4. Security Audit** — see the companion **[Builder Suite for Google Antigravity](https://github.com/wildwoodai/Builder-Suite-for-Google-Antigravity)**.
 
 ---
 
@@ -88,8 +88,8 @@ Safety is enforced mechanically in `scripts/passive_web_scanner.py` and `scripts
   - Validates DNS labels against strict RFC 1123 (plus `_dmarc.`/`_mta-sts.`) and passes explicit `-q <name> -t <type>` flags to `dig`, eliminating argument injection.
 - **Automatic Secret Redaction:**
   - `redact_secret()` masks PEM private key blocks/headers, `Bearer` tokens, provider-prefixed API keys, JWTs, quoted/unquoted secret assignments, JSON secret keys, Dockerfile `ENV`/`ARG` secrets, and embedded URI passwords before they ever reach a finding or report.
-- **Safe CI Exit Codes (`--fail-on`):**
-  - Exits `0` when no finding meets or exceeds `--fail-on` (`NONE` default); exits `2` when any finding meets or exceeds `CRITICAL` | `HIGH` | `MEDIUM` | `LOW`.
+- **Safe CI Exit Codes (`--fail-on` & Incomplete Scans):**
+  - Exits `0` when all requested primary targets scan cleanly and no finding meets or exceeds `--fail-on` (`NONE` default); exits `1` when a requested primary target fails to scan (`INCOMPLETE`); exits `2` when any finding meets or exceeds `CRITICAL` | `HIGH` | `MEDIUM` | `LOW`.
 
 ---
 
@@ -188,7 +188,7 @@ python3 scripts/audit_website.py \
 
 ### Run the Built-In Unit & Security Hardening Test Suite
 
-Verify all 12 unit and SSRF/redaction hardening tests (zero external dependencies):
+Verify all 17 unit and SSRF/redaction hardening tests (zero external dependencies):
 
 ```bash
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
@@ -285,7 +285,7 @@ This project builds on publicly documented defensive standards and guidance from
 
 ### Companion GUI Plugin
 
-Want interactive project dashboards, visual finding triage, and unified Feature Builder + Optimizer + Error Checker workflows inside Google Antigravity? Check out **[Builder Suite for Google Antigravity](https://github.com/wildwoodai/Builder-Suite-for-Google-Antigravity)**.
+Want interactive project dashboards, visual finding triage, and unified **1. Feature Builder** + **2. Optimizer** + **3. Error Checker** + **4. Security Audit** workflows inside Google Antigravity? Check out **[Builder Suite for Google Antigravity](https://github.com/wildwoodai/Builder-Suite-for-Google-Antigravity)**.
 
 ---
 

@@ -1115,6 +1115,8 @@ class RepoScanner:
         self.posture_checks: List[PostureCheck] = []
         self.external_tools_used: List[str] = []
         self.warnings: List[str] = []
+        self.repo_scanned: bool = False
+        self.scan_errors: List[str] = []
         self._has_ai_sdk: bool = False
         self._has_rate_limiter: bool = False
         self._has_helmet_or_headers: bool = False
@@ -1124,8 +1126,27 @@ class RepoScanner:
 
     def scan(self) -> None:
         if not self.root.exists() or not self.root.is_dir():
-            self.warnings.append(f"Repository path not found or not a directory: {self.root}")
+            msg = f"Repository path not found or not a directory: {self.root}"
+            self.warnings.append(msg)
+            self.scan_errors.append(msg)
+            self.repo_scanned = False
             return
+        if not os.access(self.root, os.R_OK | os.X_OK):
+            msg = f"Repository directory is not readable: {self.root}"
+            self.warnings.append(msg)
+            self.scan_errors.append(msg)
+            self.repo_scanned = False
+            return
+        try:
+            os.listdir(self.root)
+        except OSError as exc:
+            msg = f"Repository directory could not be read ({self.root}): {exc}"
+            self.warnings.append(msg)
+            self.scan_errors.append(msg)
+            self.repo_scanned = False
+            return
+
+        self.repo_scanned = True
 
         all_files = self._collect_files()
         self._detect_stack(all_files)
@@ -1292,9 +1313,11 @@ class RepoScanner:
             self.stack.add("Ruby")
 
     def _check_git_and_env_hygiene(self, files: List[Path]) -> None:
-        # Check .gitignore for secret exclusions
+        # Check .gitignore for secret exclusions (never follow symlinked .gitignore)
         gitignore = self.root / ".gitignore"
-        if gitignore.exists():
+        if gitignore.is_symlink():
+            self.warnings.append("Skipped symlinked .gitignore file for safety.")
+        elif gitignore.exists() and gitignore.is_file():
             gi_text = self._read_text(gitignore) or ""
             has_env_ignore = bool(re.search(r"^\s*\.env(?:\.\*|local|\b)", gi_text, re.MULTILINE))
             if has_env_ignore:
@@ -2290,7 +2313,8 @@ class RepoScanner:
 
     def _run_optional_external_audits(self) -> None:
         """Optionally run read-only local dependency audit commands if available."""
-        if (self.root / "package-lock.json").exists() and shutil.which("npm"):
+        pkg_lock = self.root / "package-lock.json"
+        if not pkg_lock.is_symlink() and pkg_lock.exists() and shutil.which("npm"):
             try:
                 proc = subprocess.run(
                     ["npm", "audit", "--json", "--omit=dev"],

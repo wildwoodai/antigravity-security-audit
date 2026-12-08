@@ -107,8 +107,22 @@ def render_markdown(report: AuditReport) -> str:
     counts = count_by_severity(report.findings)
     lines: List[str] = []
 
-    lines.append("# Website Security Audit & Hardening Report")
-    lines.append("")
+    if report.scan_incomplete:
+        lines.append("# Website Security Audit & Hardening Report — [INCOMPLETE]")
+        lines.append("")
+        lines.append(
+            "> **WARNING — INCOMPLETE SCAN:** One or more requested primary audit targets could not be scanned "
+            "(blocked by SSRF/host policy, unreachable, or missing/unreadable repository path). "
+            "Overall score is set to **0 / 100 (`INCOMPLETE`)** — do not treat zero findings as a clean security posture."
+        )
+        if report.scan_errors:
+            lines.append(">")
+            for err in report.scan_errors:
+                lines.append(f"> - **Scan Error:** {err}")
+        lines.append("")
+    else:
+        lines.append("# Website Security Audit & Hardening Report")
+        lines.append("")
     lines.append("> **Defensive & Non-Exploitative Attestation:** This audit was performed exclusively via read-only static source/configuration analysis and strictly passive HTTP/TLS/DNS posture inspection. Zero exploitation attempts, fuzzing, brute-forcing, or state-changing requests were executed.")
     lines.append("")
 
@@ -117,9 +131,11 @@ def render_markdown(report: AuditReport) -> str:
     lines.append("")
     lines.append(f"- **Audit Timestamp (UTC):** `{report.timestamp_utc}`")
     if report.target_repo:
-        lines.append(f"- **Repository Audited:** `{report.target_repo}` (`{report.files_scanned}` files scanned)")
+        repo_status = f"`{report.files_scanned}` files scanned" if report.repo_scanned else "**INCOMPLETE (scan failed)**"
+        lines.append(f"- **Repository Audited:** `{report.target_repo}` ({repo_status})")
     if report.target_url:
-        lines.append(f"- **Live URL Audited (Passive):** `{report.target_url}` (`{report.passive_requests_made}` read-only requests)")
+        url_status = f"`{report.passive_requests_made}` read-only requests" if report.url_scanned else "**INCOMPLETE (blocked or unreachable)**"
+        lines.append(f"- **Live URL Audited (Passive):** `{report.target_url}` ({url_status})")
     if report.detected_stack:
         lines.append(f"- **Detected Stack:** {', '.join(sorted(report.detected_stack))}")
     lines.append(f"- **Overall Posture Score:** **{report.overall_score} / 100** (Grade: **{report.overall_grade}**)")
@@ -166,8 +182,11 @@ def render_markdown(report: AuditReport) -> str:
     for dom_key, label in DOMAIN_LABELS.items():
         if dom_key == "ai_endpoints" and "AI / LLM SDK" not in report.detected_stack and not any(f.domain == "ai_endpoints" for f in report.findings):
             continue
-        sc = report.domain_scores.get(dom_key, 100)
-        lines.append(f"| {label} | **{sc}/100** | `{_bar(sc)}` |")
+        if report.scan_incomplete and not report.repo_scanned and not report.url_scanned:
+            lines.append(f"| {label} | **INCOMPLETE** | `{_bar(0)}` |")
+        else:
+            sc = report.domain_scores.get(dom_key, 100)
+            lines.append(f"| {label} | **{sc}/100** | `{_bar(sc)}` |")
     lines.append("")
 
     # 3. Passive Perimeter & Hygiene Matrix
