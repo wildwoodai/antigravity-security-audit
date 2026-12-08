@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.tmp
+node_modules/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.qa/
+.adherence/
+.optimizer/
+.security-audit/
