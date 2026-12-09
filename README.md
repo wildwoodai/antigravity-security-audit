@@ -90,6 +90,8 @@ Safety is enforced mechanically in `scripts/passive_web_scanner.py` and `scripts
   - `redact_secret()` masks PEM private key blocks/headers, `Bearer` tokens, provider-prefixed API keys, JWTs, quoted/unquoted secret assignments, JSON secret keys, Dockerfile `ENV`/`ARG` secrets, and embedded URI passwords before they ever reach a finding or report.
 - **Safe CI Exit Codes (`--fail-on` & Incomplete Scans):**
   - Exits `0` when all requested primary targets scan cleanly and no finding meets or exceeds `--fail-on` (`NONE` default); exits `1` when a requested primary target fails to scan (`INCOMPLETE`); exits `2` when any finding meets or exceeds `CRITICAL` | `HIGH` | `MEDIUM` | `LOW`.
+- **Mechanical Zero-Breakage Remediation Verifier (`scripts/verify_remediation.py` + `scripts/browser_smoke.mjs`):**
+  - Security fixes (strict CSP, CORS, `__Host-`/`SameSite` cookies, CSRF, auth/RLS, schema validation) are mechanically verified against the live app before closure: runs build/test/smoke commands strictly with `shell=False` (rejecting shell metacharacters), executes a zero-orphan headless browser sweep asserting **0 CSP violations, 0 uncaught page/console errors, 0 broken images/assets, 0 unexpected `4xx`/`5xx` requests, and non-blank UI**, re-runs `audit_website.py` to confirm `0` new security findings, and writes a tamper-evident SHA-256 receipt (`0600`) bound to the current repository state (`--check-receipt` fails closed on tampering or subsequent code edits).
 
 ---
 

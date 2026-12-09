@@ -134,15 +134,31 @@ Stop after delivering the verified report and P0–P3 plan, and ask the user whi
 
 ---
 
-### Phase 6 · Remediation Verification, Baseline Diff & Lock & Learn
+### Phase 6 · Mechanical Zero-Breakage Remediation Verification, Baseline Diff & Lock & Learn
 
 When the user instructs you to fix findings:
 
 1. **Work Defensively on a Clean Working Branch (Zero Autonomous Commits):**
    - Apply minimal, idiomatic fixes directly guided by `./references/hardening-playbooks.md`.
    - Never run `git commit`, `git tag`, or `git push` on your own — present the verified diff for the user to review and commit.
-2. **Verify Zero Functional Regressions:**
-   - Run the project's existing build, typecheck, linter, and automated test suite.
+2. **Run Mechanical Zero-Breakage Verification (`verify_remediation.py` + `browser_smoke.mjs`):**
+   - Do **NOT** claim a security fix is complete based on static code reading or a security re-scan alone — security hardening (strict CSP, CORS, `__Host-`/`SameSite` cookies, `COOP`/`CORP`, CSRF, auth/RLS, schema tightening) frequently breaks real web pages, assets, logins, or API calls in ways unit tests miss.
+   - Execute the bundled mechanical verifier (`shell=False`, zero-orphan headless Chrome CDP, tamper-evident SHA-256 receipt bound to the exact repo fingerprint):
+     ```bash
+     python3 "<SKILL_DIR>/scripts/verify_remediation.py" \
+       --repo "<REPO_PATH>" \
+       --receipt "<REPO_PATH>/.security-audit/remediation-receipt.json" \
+       --build-cmd "<BUILD_CMD>" \
+       --test-cmd "<TEST_CMD>" \
+       --url "http://127.0.0.1:<PORT>" --routes "/,/login,/dashboard" --allow-local-dev \
+       --baseline "<REPO_PATH>/.security-audit/baseline.json"
+     ```
+     *(Pass `--allow-statuses "/api/admin:401"` for endpoints intentionally returning `401`/`403` to unauthenticated checks. If any further edit is made afterward, re-run `verify_remediation.py` because any code change invalidates the receipt with `REMEDIATION_RECEIPT_STALE`.)*
+   - Verify **all** of the following pass cleanly (exit code `0`):
+     - Project build, typecheck, and automated unit/integration test suites pass.
+     - Live headless browser sweep reports **0 CSP violations**, **0 uncaught page errors**, **0 console errors**, **0 broken images/assets**, **0 unexpected `4xx`/`5xx` requests**, and **non-blank rendered UI**.
+     - Legitimate user flows affected by the fix (login/sign-out/cookies, valid forms/APIs, allowed CORS origins) still work end-to-end.
+     - Security rescan confirms **0 new security findings** (`new_findings_count == 0`).
 3. **Re-Audit & Prove Baseline Improvement:**
    - Re-run `audit_website.py` comparing against the saved baseline:
      ```bash
@@ -158,9 +174,9 @@ When the user instructs you to fix findings:
      - **0 New findings** (`new_count == 0`) were introduced.
      - Overall score and grade improved.
 4. **Lock Updated Baseline:**
-   - Once the user approves the remediated state, refresh the baseline snapshot with `--save-baseline "<REPO_PATH>/.security-audit/baseline.json"`.
+   - Once `verify_remediation.py --check-receipt` exits `0` and the user approves the remediated state, refresh the baseline snapshot with `--save-baseline "<REPO_PATH>/.security-audit/baseline.json"`.
 5. **Lock & Learn:**
-   - Add targeted automated security regression tests (e.g., cross-tenant BOLA denial tests, unauthenticated Server Action/admin rejection tests, strict schema rejection tests, webhook HMAC failure tests).
+   - Add targeted automated regression tests locking **both** the security control (cross-tenant BOLA denial, unauthenticated Server Action/admin `401`, strict schema rejection, webhook HMAC failure) **and** the legitimate happy-path user flow (valid authenticated action, valid CSP asset loading).
    - If the repository maintains an `AGENTS.md` (or the user requests one), append concise, project-specific security guardrails documenting the verified DAL auth pattern, header policy, and validation boundary so future agent runs never reintroduce the closed vulnerabilities.
 
 ---
