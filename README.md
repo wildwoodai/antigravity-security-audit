@@ -33,7 +33,7 @@ flowchart TD
     W3["sec-infra-ai: Secrets, Supply Chain, BaaS RLS, Origin Lockdown, Perimeter & OWASP LLM Top 10"]
     P4["Phase 4: Threat Synthesis, Exact file:line Verification & Deduplication"]
     P5["Phase 5: Phased P0-P3 Remediation & Defense-in-Depth Hardening Plan"]
-    P6["Phase 6: Verified Fixes, --baseline Diff Proof, Baseline Lock & Regression Tests"]
+    P6["Phase 6: Verified Fixes + Zero-Breakage Gate (verify_remediation.py + browser_smoke.mjs) -> Baseline Lock & Regression Tests"]
 
     P1 --> P2
     P2 --> RS
@@ -99,8 +99,8 @@ Safety is enforced mechanically in `scripts/passive_web_scanner.py` and `scripts
 
 ### Prerequisites
 - **Python 3.9+** (standard library only — zero `pip` installs needed)
-- **Node.js 18+** *(only needed if using `scripts/install.mjs`)*
-- Optional: `dig` on `PATH` for passive DNS (`CAA`/`SPF`/`DMARC`/`DNSSEC`/`CNAME`) checks, and `npm` if passing `--run-external-tools`
+- **Node.js 22+** *(or Node.js 18+ with WebSocket — used by `scripts/install.mjs` and optional live headless browser CSP/console/asset smoke checks via `scripts/browser_smoke.mjs`)*
+- Optional: local Chrome/Chromium (or Playwright `chrome-headless-shell`) for live browser smoke verification, `dig` on `PATH` for passive DNS checks, and `npm` if passing `--run-external-tools`
 
 ### Option A — Global Install (Recommended for All Antigravity Workspaces)
 
@@ -188,9 +188,47 @@ python3 scripts/audit_website.py \
 | `--fail-on <sev>` | CI gate: `NONE` (default), `CRITICAL`, `HIGH`, `MEDIUM`, or `LOW` (exits `2` on threshold violation). |
 | `--print-report` | Print the full Markdown report to `stdout`. |
 
-### Run the Built-In Unit & Security Hardening Test Suite
+### Zero-Breakage Remediation Verifier (`scripts/verify_remediation.py` + `scripts/browser_smoke.mjs`)
 
-Verify all 17 unit and SSRF/redaction hardening tests (zero external dependencies):
+After applying security hardening edits (CSP headers, CORS allowlists, `__Host-`/`SameSite` cookies, CSRF protection, auth/DAL guards, or schema validation), prove mechanically that the fixes broke **zero** features, builds, tests, or rendered browser routes before closing findings:
+
+```bash
+# 1. Run mechanical build + test + live browser CSP/console/asset smoke + security re-scan and write SHA-256 receipt
+python3 scripts/verify_remediation.py \
+  --repo /path/to/web-app \
+  --receipt /path/to/web-app/.security-audit/remediation-receipt.json \
+  --build-cmd "npm run build" \
+  --test-cmd "npm test" \
+  --url http://localhost:3000 \
+  --routes / /login /dashboard \
+  --allow-local-dev \
+  --baseline /path/to/web-app/.security-audit/baseline.json
+
+# 2. Verify an existing receipt matches the current repo snapshot cleanly (fails closed on drift/tampering)
+python3 scripts/verify_remediation.py \
+  --repo /path/to/web-app \
+  --receipt /path/to/web-app/.security-audit/remediation-receipt.json \
+  --check-receipt
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--repo <path>` | Target web repository whose snapshot hash is bound into the SHA-256 receipt. |
+| `--receipt <path>` | Output receipt JSON path (`0600` permissions) or existing receipt to validate with `--check-receipt`. |
+| `--build-cmd <cmd>` | Build command executed strictly via `shell=False` (rejects shell metacharacters). |
+| `--test-cmd <cmd>` | Test command executed strictly via `shell=False`. |
+| `--smoke-cmd <cmd>` | Optional additional smoke-test command executed strictly via `shell=False`. |
+| `--url <url>` | Live staging or local dev URL swept by zero-orphan `scripts/browser_smoke.mjs` (`0` CSP violations, `0` console/page errors, `0` broken images, `0` unexpected `4xx`/`5xx`, non-blank UI). |
+| `--routes <r1 ...>` | Same-origin route paths to sweep under `--url` (default: `/`). |
+| `--allow-local-dev` | Explicitly opt in to sweeping `http://localhost` / `http://127.0.0.1` dev servers. |
+| `--allow-statuses <codes>` | Comma-separated expected HTTP status codes (e.g., `401,403` on protected routes) not treated as regressions. |
+| `--baseline <path>` | Previous `audit_website.py` JSON baseline used to assert `0` newly introduced security regressions. |
+| `--require-browser` | Fail closed if a local headless browser binary is unavailable instead of skipping the browser stage. |
+| `--check-receipt` | Verify receipt SHA-256 digest and repo snapshot hash without re-running checks (exits `0` if valid, `2` if stale/invalid). |
+
+### Run the Built-In Unit, Hardening & Remediation Test Suite
+
+Verify all 22 unit, SSRF/redaction hardening, and live-browser zero-breakage remediation tests (zero external dependencies):
 
 ```bash
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
@@ -270,8 +308,11 @@ antigravity-security-audit/
     ├── repo_scanner.py                          # 59-rule static code/config/CI/CD + access-point engine
     ├── passive_web_scanner.py                   # 40-rule SSRF-hardened passive HTTP/TLS/HTML/DNS engine
     ├── report_builder.py                        # Markdown/JSON renderer, baseline diff & P0-P3 planner
+    ├── verify_remediation.py                    # Mechanical zero-breakage verifier & SHA-256 receipt gate
+    ├── browser_smoke.mjs                        # Zero-orphan headless browser CSP/console/network/asset smoke check
     ├── test_audit_website.py                    # End-to-end static, passive & CLI baseline unit tests
-    └── test_security_hardening.py               # SSRF, redirect, DNS injection & redaction hardening tests
+    ├── test_security_hardening.py               # SSRF, redirect, DNS injection & redaction hardening tests
+    └── test_verify_remediation.py               # Zero-breakage receipt, shell=False & live-browser smoke tests
 ```
 
 ---
